@@ -1,4 +1,10 @@
-"""Durable module records; a write transaction holds its snapshot through validation."""
+"""Durable module records; a write transaction holds its snapshot through validation.
+
+业务规则经常横跨多个模块（例如“恢复工序”要先看遗物是否仍处于借出状态，
+“归还确认”要核对同一器物是否还有未交接的工序回执）。因此写操作使用
+``transaction(*modules)``：在一个 SQLite ``BEGIN IMMEDIATE`` 事务里同时读入并
+写回多个模块，冲突的两方只能有一方先提交，另一方在读到真实结果后失败。
+"""
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -13,8 +19,12 @@ from app.seed import SEED_ROWS
 class Store:
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # (connection, {module: records}) —— 一次事务内的快照
         self.active = ContextVar("workbench_transaction", default=None)
+        self.initialise()
+
+    def initialise(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -27,23 +37,49 @@ class Store:
                 ],
             )
 
+    def reset(self, path=None):
+        """就地切换到另一份数据库并重新写入示例数据（测试用，单例引用不变）。"""
+        self.path = Path(path or os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
+        self.active = ContextVar("workbench_transaction", default=None)
+        self.initialise()
+
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def transaction(self, *modules):
+        """Open one read/write transaction spanning several modules.
+
+        嵌套调用复用外层事务，不单独提交；只有最外层在成功退出时写回快照。
+        """
+        active = self.active.get()
+        if active is not None:
+            db, records = active
+            for module in modules:
+                if module not in records:
+                    records[module] = self.read(db, module)
+            yield records
+            return
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {module: self.read(db, module) for module in modules}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for module, rows in records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(rows, ensure_ascii=False), module),
+                    )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit(self, module):
+        """Backwards-compatible single-module write transaction."""
+        with self.transaction(module) as records:
+            yield records[module]
 
     @staticmethod
     def read(db, module):
@@ -57,14 +93,19 @@ class Store:
 
     def rows(self, module):
         active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        if active is not None:
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    def find_by(self, module, field, value):
+        return next((row for row in self.rows(module) if row.get(field) == value), None)
 
     def overview(self):
         with closing(self.connect()) as db:
